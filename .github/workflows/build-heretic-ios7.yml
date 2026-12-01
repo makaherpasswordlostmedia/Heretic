@@ -1093,437 +1093,310 @@ jobs:
           HRYML_EOF
           mkdir -p "$(dirname 'ios/src/app/HRTouchOverlay.mm')"
           cat > 'ios/src/app/HRTouchOverlay.mm' <<'HRYML_EOF'
-          // HRTouchOverlay.mm
+          // HRTouchOverlay.mm -- on-screen controls built from plain UIViews (no CALayer caches, no C++ ivars).
           //
-          // Layout (landscape):
-          //   bottom-left : 8-way virtual stick (up/down = forward/back, left/right = turn) + two strafe buttons
-          //   bottom-right: FIRE (Space), USE (X), RUN (latch, Z), inventory left / right ([ / ])
-          //   top         : MENU (Esc), ENTER (use artifact), TAB (map), Y, N, weapon keys 1..7, fly up / down (U / J)
-          //   anywhere else: dragging turns the player (relative mouse motion, X axis)
+          //   left   : stick (8-way: arrows) with two strafe buttons above it
+          //   right  : FIRE, USE, RUN (latch), inventory [ ] (ENTER = use artifact)
+          //   top    : ESC ENTER MAP Y N, weapons 1..7, fly up / down
+          //   rest   : dragging on the empty screen turns the player (relative mouse X)
           //
-          // Performance notes (iPad 1 / A4 / SGX535):
-          //   The previous version redrew the whole screen with Core Graphics (drawRect) on the main thread on every
-          //   button press and stick change, then re-blended a full-screen translucent layer over the GL layer.
-          //   Now every control is its own small CALayer with a pre-rendered bitmap (normal / pressed) that is created
-          //   once per layout. Pressing a button only swaps `contents`, moving the stick only moves the knob layer:
-          //   no CPU drawing, no text measuring, no full-screen backing store. Touch bookkeeping uses a fixed slot
-          //   array instead of NSDictionary/NSValue allocations per touch event.
+          // Every control receives its own touches (multi-touch works per control), so there is no shared slot table.
           #import "HRTouchOverlay.h"
           #import "HRHost.h"
 
           #import <QuartzCore/QuartzCore.h>
-
-          #include <vector>
+          #include <math.h>
           #include "hios_bridge.h"
 
-          static inline int K(int k) { return k; }
-
-          namespace {
-
-          enum ControlKind { kButton, kStick, kLook };
-
-          struct Control {
-          	ControlKind kind;
-          	CGPoint center;
-          	CGFloat radius;                 // buttons and stick are round
-          	NSString* label;
-          	std::vector<int> keys;          // KeyboardKey values sent while pressed
-          	BOOL latch;                     // toggles on tap instead of following the finger
-          	BOOL latched;
-          	int pressCount;                 // number of touches holding it (0/1)
-          };
-
-          // Press-count per key so two controls mapping to the same key do not release each other.
-          static int g_key_down_count[256];
-
+          // Press count per key so two controls mapped to the same key do not release each other.
+          static int g_key_count[256];
           static void KeyDown(int key) {
-          	if (key < 0 || key >= 256) return;
-          	if (g_key_down_count[key]++ == 0) hios_event_push_key(key, 1);
+          	if (key < 0 || key > 255) return;
+          	if (g_key_count[key]++ == 0) hios_event_push_key(key, 1);
           }
           static void KeyUp(int key) {
-          	if (key < 0 || key >= 256) return;
-          	if (g_key_down_count[key] > 0 && --g_key_down_count[key] == 0) hios_event_push_key(key, 0);
+          	if (key < 0 || key > 255) return;
+          	if (g_key_count[key] > 0 && --g_key_count[key] == 0) hios_event_push_key(key, 0);
           }
 
-          enum StickDir { kDirUp = 1, kDirDown = 2, kDirLeft = 4, kDirRight = 8 };
+          static UIColor* Fill(BOOL on) { return [UIColor colorWithWhite:on ? 1.0 : 0.0 alpha:on ? 0.45 : 0.28]; }
 
-          constexpr int kMaxTouches = 12;
+          // ---------------------------------------------------------------------------
+          @interface HRKeyButton : UIView
+          - (instancetype)initWithTitle:(NSString*)title keys:(NSArray*)keys latch:(BOOL)latch;
+          - (void)releaseKeys;
+          @end
 
-          struct TouchSlot {
-          	const void* touch;              // UITouch pointer used as identity (nullptr = free slot)
-          	int control;                    // control index, or -1 for the look area
-          	CGPoint last;                   // last position (look area)
-          };
-
-          }  // namespace
-
-          @implementation HRTouchOverlay {
-          	std::vector<Control> _controls;
-          	NSMutableArray* _layers;                // CALayer per control (same indices as _controls)
-          	NSMutableArray* _imgOff;                // UIImage per control, released state
-          	NSMutableArray* _imgOn;                 // UIImage per control, pressed / latched state
-          	CALayer* _knob;
-          	TouchSlot _slots[kMaxTouches];
-          	int _stickIndex;
-          	int _stickDirs;                         // directions currently held by the stick
-          	CGFloat _unit;
-          	CGSize _builtForSize;
+          @implementation HRKeyButton {
+          	NSArray* _keys;
+          	BOOL _latch, _latched, _down;
+          	UILabel* _label;
           }
 
-          - (instancetype)initWithFrame:(CGRect)frame {
-          	if ((self = [super initWithFrame:frame])) {
-          		self.backgroundColor = [UIColor clearColor];
-          		self.opaque = NO;
-          		self.multipleTouchEnabled = YES;
+          - (instancetype)initWithTitle:(NSString*)title keys:(NSArray*)keys latch:(BOOL)latch {
+          	if ((self = [super initWithFrame:CGRectMake(0, 0, 40, 40)])) {
+          		_keys = keys;
+          		_latch = latch;
+          		self.multipleTouchEnabled = NO;
           		self.exclusiveTouch = NO;
-          		self.clearsContextBeforeDrawing = NO;
-          		_layers = [NSMutableArray array];
-          		_imgOff = [NSMutableArray array];
-          		_imgOn = [NSMutableArray array];
-          		for (int i = 0; i < kMaxTouches; i++) _slots[i] = TouchSlot{nullptr, -1, CGPointZero};
-          		_stickIndex = -1;
-          		_builtForSize = CGSizeZero;
-          		[self buildControls];
+          		self.backgroundColor = Fill(NO);
+          		self.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.45].CGColor;
+          		self.layer.borderWidth = 1.5;
+          		_label = [[UILabel alloc] initWithFrame:self.bounds];
+          		_label.text = title;
+          		_label.textAlignment = NSTextAlignmentCenter;
+          		_label.textColor = [UIColor colorWithWhite:1 alpha:0.9];
+          		_label.backgroundColor = [UIColor clearColor];
+          		_label.userInteractionEnabled = NO;
+          		_label.adjustsFontSizeToFitWidth = YES;
+          		[self addSubview:_label];
           	}
           	return self;
           }
 
           - (void)layoutSubviews {
           	[super layoutSubviews];
-          	// Only rebuild when the size really changed (rotation); layoutSubviews can fire for other reasons.
-          	if (CGSizeEqualToSize(_builtForSize, self.bounds.size)) return;
-          	[self releaseAll];
-          	[self buildControls];
+          	self.layer.cornerRadius = self.bounds.size.width / 2;
+          	_label.frame = CGRectInset(self.bounds, 4, 4);
+          	_label.font = [UIFont boldSystemFontOfSize:MAX(10.0, self.bounds.size.width * 0.30)];
           }
+
+          - (void)refresh { self.backgroundColor = Fill(_down || _latched); }
+
+          - (void)pressKeys { for (NSNumber* k in _keys) KeyDown(k.intValue); }
+          - (void)liftKeys { for (NSNumber* k in _keys) KeyUp(k.intValue); }
+
+          - (void)touchesBegan:(NSSet*)touches withEvent:(UIEvent*)event {
+          	if (_latch) {
+          		_latched = !_latched;
+          		if (_latched) [self pressKeys]; else [self liftKeys];
+          	} else if (!_down) {
+          		_down = YES;
+          		[self pressKeys];
+          	}
+          	[self refresh];
+          }
+
+          - (void)finish {
+          	if (!_latch && _down) {
+          		_down = NO;
+          		[self liftKeys];
+          	}
+          	[self refresh];
+          }
+
+          - (void)touchesEnded:(NSSet*)touches withEvent:(UIEvent*)event { [self finish]; }
+          - (void)touchesCancelled:(NSSet*)touches withEvent:(UIEvent*)event { [self finish]; }
+
+          - (void)releaseKeys {
+          	if (_down || _latched) [self liftKeys];
+          	_down = NO;
+          	_latched = NO;
+          	[self refresh];
+          }
+
+          @end
 
           // ---------------------------------------------------------------------------
-          // Pre-rendered bitmaps
-          // ---------------------------------------------------------------------------
-          static UIImage* RenderCircle(CGFloat radius, NSString* label, CGFloat fontSize, BOOL on, BOOL stick) {
-          	CGFloat scale = [UIScreen mainScreen].scale;
-          	CGSize size = CGSizeMake(ceil(2 * radius), ceil(2 * radius));
-          	UIGraphicsBeginImageContextWithOptions(size, NO, scale);
-          	CGContextRef g = UIGraphicsGetCurrentContext();
-          	CGRect r = CGRectMake(0, 0, size.width, size.height);
-          	if (stick) {
-          		CGContextSetFillColorWithColor(g, [UIColor colorWithWhite:1 alpha:0.10].CGColor);
-          		CGContextFillEllipseInRect(g, r);
-          		CGContextSetStrokeColorWithColor(g, [UIColor colorWithWhite:1 alpha:0.35].CGColor);
-          		CGContextSetLineWidth(g, 2);
-          		CGContextStrokeEllipseInRect(g, CGRectInset(r, 1, 1));
-          	} else {
-          		CGContextSetFillColorWithColor(g, [UIColor colorWithWhite:(on ? 1.0 : 0.0) alpha:(on ? 0.45 : 0.28)].CGColor);
-          		CGContextFillEllipseInRect(g, r);
-          		CGContextSetStrokeColorWithColor(g, [UIColor colorWithWhite:1 alpha:0.45].CGColor);
-          		CGContextSetLineWidth(g, 1.5);
-          		CGContextStrokeEllipseInRect(g, CGRectInset(r, 1, 1));
-          		if (label.length) {
-          			NSDictionary* attrs = @{
-          				NSFontAttributeName : [UIFont boldSystemFontOfSize:fontSize],
-          				NSForegroundColorAttributeName : [UIColor colorWithWhite:1.0 alpha:0.85],
-          			};
-          			CGSize ts = [label sizeWithAttributes:attrs];
-          			[label drawAtPoint:CGPointMake((size.width - ts.width) / 2, (size.height - ts.height) / 2)
-          			    withAttributes:attrs];
-          		}
+          enum { kUp = 1, kDown = 2, kLeft = 4, kRight = 8 };
+
+          @interface HRStick : UIView
+          - (void)releaseKeys;
+          @end
+
+          @implementation HRStick {
+          	int _dirs;
+          	UIView* _knob;
+          }
+
+          - (instancetype)initWithFrame:(CGRect)frame {
+          	if ((self = [super initWithFrame:frame])) {
+          		self.multipleTouchEnabled = NO;
+          		self.backgroundColor = [UIColor colorWithWhite:1 alpha:0.10];
+          		self.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
+          		self.layer.borderWidth = 2;
+          		_knob = [[UIView alloc] initWithFrame:CGRectZero];
+          		_knob.backgroundColor = [UIColor whiteColor];
+          		_knob.alpha = 0.25;
+          		_knob.userInteractionEnabled = NO;
+          		[self addSubview:_knob];
           	}
-          	UIImage* img = UIGraphicsGetImageFromCurrentImageContext();
-          	UIGraphicsEndImageContext();
-          	return img;
+          	return self;
           }
 
-          static UIImage* RenderKnob(CGFloat radius) {
-          	CGFloat scale = [UIScreen mainScreen].scale;
-          	CGSize size = CGSizeMake(ceil(2 * radius), ceil(2 * radius));
-          	UIGraphicsBeginImageContextWithOptions(size, NO, scale);
-          	CGContextRef g = UIGraphicsGetCurrentContext();
-          	CGContextSetFillColorWithColor(g, [UIColor whiteColor].CGColor);
-          	CGContextFillEllipseInRect(g, CGRectMake(0, 0, size.width, size.height));
-          	UIImage* img = UIGraphicsGetImageFromCurrentImageContext();
-          	UIGraphicsEndImageContext();
-          	return img;
+          - (void)layoutSubviews {
+          	[super layoutSubviews];
+          	self.layer.cornerRadius = self.bounds.size.width / 2;
+          	CGFloat kr = self.bounds.size.width * 0.30;
+          	_knob.bounds = CGRectMake(0, 0, kr, kr);
+          	_knob.layer.cornerRadius = kr / 2;
+          	[self moveKnob];
           }
 
-          // ---------------------------------------------------------------------------
-          - (void)addButton:(NSString*)label x:(CGFloat)x y:(CGFloat)y r:(CGFloat)r keys:(std::vector<int>)keys latch:(BOOL)latch {
-          	Control c = {kButton, CGPointMake(x, y), r, label, keys, latch, NO, 0};
-          	_controls.push_back(c);
-          }
-
-          - (void)buildControls {
-          	[self releaseAll];
-          	_controls.clear();
-          	CGSize sz = self.bounds.size;
-          	_builtForSize = sz;
-          	CGFloat W = sz.width, H = sz.height;
-          	_unit = MAX(1.0, MIN(H / 320.0, 2.0));
-          	CGFloat u = _unit, m = 14 * u;
-
-          	// Stick.
-          	CGFloat sr = 62 * u;
-          	Control stick = {kStick, CGPointMake(m + sr, H - m - sr), sr, nil, {}, NO, NO, 0};
-          	_stickIndex = (int)_controls.size();
-          	_controls.push_back(stick);
-
-          	// Strafe buttons above the stick.
-          	[self addButton:@"<" x:m + 20 * u y:H - m - 2 * sr - 24 * u r:20 * u keys:std::vector<int>{','} latch:NO];
-          	[self addButton:@">" x:m + 2 * sr - 20 * u y:H - m - 2 * sr - 24 * u r:20 * u keys:std::vector<int>{'.'} latch:NO];
-
-          	// Right cluster.
-          	CGFloat fr = 40 * u;
-          	CGFloat fx = W - m - fr, fy = H - m - fr;
-          	[self addButton:@"FIRE" x:fx y:fy r:fr keys:std::vector<int>{' '} latch:NO];
-          	[self addButton:@"USE" x:fx - fr - 32 * u y:fy + 8 * u r:30 * u keys:std::vector<int>{'x'} latch:NO];
-          	[self addButton:@"RUN" x:fx - 6 * u y:fy - fr - 30 * u r:26 * u keys:std::vector<int>{'z'} latch:YES];
-          	[self addButton:@"[" x:fx - fr - 52 * u y:fy - 40 * u r:22 * u keys:std::vector<int>{'['} latch:NO];
-          	[self addButton:@"]" x:fx - fr - 4 * u y:fy - 76 * u r:22 * u keys:std::vector<int>{']'} latch:NO];
-
-          	// Top row: system keys, then weapons.
-          	CGFloat tr = 18 * u, ty = m + tr, tx = m + tr;
-          	NSArray* names = @[@"ESC", @"ENTER", @"MAP", @"Y", @"N"];
-          	int sys[] = {HK_ESCAPE, HK_ENTER, HK_TAB, 'y', 'n'};
-          	for (NSUInteger i = 0; i < names.count; i++) {
-          		[self addButton:names[i] x:tx y:ty r:tr keys:std::vector<int>{sys[i]} latch:NO];
-          		tx += 2 * tr + 6 * u;
-          	}
-          	int nums[] = {'1', '2', '3', '4', '5', '6', '7'};
-          	CGFloat wr = 15 * u;
-          	CGFloat wx = W - m - wr;
-          	[self addButton:@"U" x:W - m - wr y:m + 3 * wr + 8 * u r:wr keys:std::vector<int>{'u'} latch:NO];
-          	[self addButton:@"J" x:W - m - 3 * wr - 4 * u y:m + 3 * wr + 8 * u r:wr keys:std::vector<int>{'j'} latch:NO];
-          	for (int i = 6; i >= 0; i--) {
-          		[self addButton:[NSString stringWithFormat:@"%d", i + 1] x:wx y:m + wr r:wr keys:std::vector<int>{nums[i]} latch:NO];
-          		wx -= 2 * wr + 4 * u;
-          	}
-
-          	// Build the layers (one-time CPU rendering per layout).
-          	[CATransaction begin];
-          	[CATransaction setDisableActions:YES];
-          	for (CALayer* l in [self.layer.sublayers copy]) [l removeFromSuperlayer];
-          	[_layers removeAllObjects];
-          	[_imgOff removeAllObjects];
-          	[_imgOn removeAllObjects];
-
-          	CGFloat screenScale = [UIScreen mainScreen].scale;
-          	CGFloat fontSize = MAX(9.0, 11.0 * u);
-          	for (size_t i = 0; i < _controls.size(); i++) {
-          		const Control& c = _controls[i];
-          		BOOL isStick = c.kind == kStick;
-          		UIImage* off = RenderCircle(c.radius, c.label, fontSize, NO, isStick);
-          		UIImage* on = isStick ? off : RenderCircle(c.radius, c.label, fontSize, YES, NO);
-          		CALayer* layer = [CALayer layer];
-          		layer.frame = CGRectMake(c.center.x - c.radius, c.center.y - c.radius, 2 * c.radius, 2 * c.radius);
-          		layer.contentsScale = screenScale;
-          		layer.contents = (__bridge id)off.CGImage;
-          		layer.opaque = NO;
-          		layer.actions = @{@"contents" : [NSNull null], @"position" : [NSNull null], @"opacity" : [NSNull null],
-          		                  @"bounds" : [NSNull null], @"hidden" : [NSNull null]};
-          		[self.layer addSublayer:layer];
-          		[_layers addObject:layer];
-          		[_imgOff addObject:off];
-          		[_imgOn addObject:on];
-          	}
-
-          	// Stick knob.
-          	const Control& s = _controls[_stickIndex];
-          	CGFloat kr = s.radius * 0.30;
-          	_knob = [CALayer layer];
-          	_knob.bounds = CGRectMake(0, 0, 2 * kr, 2 * kr);
-          	_knob.position = s.center;
-          	_knob.contentsScale = screenScale;
-          	_knob.contents = (__bridge id)RenderKnob(kr).CGImage;
-          	_knob.opacity = 0.25f;
-          	_knob.opaque = NO;
-          	_knob.actions = @{@"contents" : [NSNull null], @"position" : [NSNull null], @"opacity" : [NSNull null]};
-          	[self.layer addSublayer:_knob];
-          	[CATransaction commit];
-          }
-
-          // Pure layer updates: no redraw, no allocation, no implicit animation.
-          - (void)refreshControl:(int)i {
-          	const Control& c = _controls[i];
-          	BOOL on = c.pressCount > 0 || c.latched;
-          	CALayer* layer = _layers[i];
-          	UIImage* img = on ? _imgOn[i] : _imgOff[i];
-          	[CATransaction begin];
-          	[CATransaction setDisableActions:YES];
-          	layer.contents = (__bridge id)img.CGImage;
-          	[CATransaction commit];
-          }
-
-          - (void)refreshKnob {
-          	const Control& s = _controls[_stickIndex];
+          - (void)moveKnob {
+          	CGFloat r = self.bounds.size.width / 2;
           	CGFloat dx = 0, dy = 0;
-          	if (_stickDirs & kDirLeft) dx -= 1;
-          	if (_stickDirs & kDirRight) dx += 1;
-          	if (_stickDirs & kDirUp) dy -= 1;
-          	if (_stickDirs & kDirDown) dy += 1;
+          	if (_dirs & kLeft) dx -= 1;
+          	if (_dirs & kRight) dx += 1;
+          	if (_dirs & kUp) dy -= 1;
+          	if (_dirs & kDown) dy += 1;
           	CGFloat n = sqrt(dx * dx + dy * dy);
           	if (n > 0) { dx /= n; dy /= n; }
-          	[CATransaction begin];
-          	[CATransaction setDisableActions:YES];
-          	_knob.position = CGPointMake(s.center.x + dx * s.radius * 0.55, s.center.y + dy * s.radius * 0.55);
-          	_knob.opacity = n > 0 ? 0.55f : 0.25f;
-          	[CATransaction commit];
+          	_knob.center = CGPointMake(r + dx * r * 0.55, r + dy * r * 0.55);
+          	_knob.alpha = n > 0 ? 0.55 : 0.25;
           }
 
-          // ---------------------------------------------------------------------------
-          // Hit testing
-          // ---------------------------------------------------------------------------
-          - (int)controlIndexAt:(CGPoint)p {
-          	// Buttons win over the stick; the stick over the look area.
-          	for (int i = (int)_controls.size() - 1; i >= 0; i--) {
-          		const Control& c = _controls[i];
-          		CGFloat dx = p.x - c.center.x, dy = p.y - c.center.y;
-          		CGFloat r = c.radius + (c.kind == kButton ? 6 * _unit : 0);   // a little slop for thumbs
-          		if (dx * dx + dy * dy <= r * r) return i;
+          - (int)dirsFor:(CGPoint)p {
+          	CGFloat r = self.bounds.size.width / 2;
+          	CGFloat dx = p.x - r, dy = p.y - r;
+          	if (sqrt(dx * dx + dy * dy) < r * 0.22) return 0;
+          	CGFloat a = atan2(-dy, dx);   // 0 = right, pi/2 = up
+          	int d = 0;
+          	if (a > M_PI / 8 && a < 7 * M_PI / 8) d |= kUp;
+          	if (a < -M_PI / 8 && a > -7 * M_PI / 8) d |= kDown;
+          	if (fabs(a) < 3 * M_PI / 8) d |= kRight;
+          	if (fabs(a) > 5 * M_PI / 8) d |= kLeft;
+          	return d;
+          }
+
+          - (void)apply:(int)dirs {
+          	static const int bits[4] = {kUp, kDown, kLeft, kRight};
+          	static const int keys[4] = {HK_UPARROW, HK_DOWNARROW, HK_LEFTARROW, HK_RIGHTARROW};
+          	int changed = dirs ^ _dirs;
+          	for (int i = 0; i < 4; i++) {
+          		if (!(changed & bits[i])) continue;
+          		if (dirs & bits[i]) KeyDown(keys[i]); else KeyUp(keys[i]);
           	}
-          	return -1;   // look area
-          }
-
-          - (int)stickDirsForPoint:(CGPoint)p {
-          	const Control& s = _controls[_stickIndex];
-          	CGFloat dx = p.x - s.center.x, dy = p.y - s.center.y;
-          	CGFloat dist = sqrt(dx * dx + dy * dy);
-          	if (dist < s.radius * 0.22) return 0;
-          	CGFloat a = atan2(-dy, dx);   // 0 = right, +pi/2 = up
-          	int dirs = 0;
-          	// 8 sectors of 45 degrees; diagonals set two bits.
-          	if (a > M_PI / 8 && a < 7 * M_PI / 8) dirs |= kDirUp;
-          	if (a < -M_PI / 8 && a > -7 * M_PI / 8) dirs |= kDirDown;
-          	if (fabs(a) < 3 * M_PI / 8) dirs |= kDirRight;
-          	if (fabs(a) > 5 * M_PI / 8) dirs |= kDirLeft;
-          	return dirs;
-          }
-
-          - (void)applyStickDirs:(int)dirs {
-          	int changed = dirs ^ _stickDirs;
-          	if (!changed) return;
-          	struct Map { int bit; int k1; int k2; };
-          	static const Map map[] = {
-          		{kDirUp,    HK_UPARROW,    0},
-          		{kDirDown,  HK_DOWNARROW,  0},
-          		{kDirLeft,  HK_LEFTARROW,  0},
-          		{kDirRight, HK_RIGHTARROW, 0},
-          	};
-          	for (const Map& m : map) {
-          		if (!(changed & m.bit)) continue;
-          		if (dirs & m.bit) { KeyDown(m.k1); if (m.k2) KeyDown(m.k2); }
-          		else              { KeyUp(m.k1);   if (m.k2) KeyUp(m.k2); }
-          	}
-          	_stickDirs = dirs;
-          	if (_stickIndex >= 0 && !_controls.empty()) [self refreshKnob];
-          }
-
-          // ---------------------------------------------------------------------------
-          // Touch slots
-          // ---------------------------------------------------------------------------
-          - (int)slotFor:(UITouch*)t {
-          	const void* key = (__bridge const void*)t;
-          	for (int i = 0; i < kMaxTouches; i++) if (_slots[i].touch == key) return i;
-          	return -1;
-          }
-
-          - (int)allocSlotFor:(UITouch*)t {
-          	for (int i = 0; i < kMaxTouches; i++) {
-          		if (!_slots[i].touch) {
-          			_slots[i].touch = (__bridge const void*)t;
-          			return i;
-          		}
-          	}
-          	return -1;
-          }
-
-          // ---------------------------------------------------------------------------
-          // Touches
-          // ---------------------------------------------------------------------------
-          - (void)pressControl:(int)i {
-          	Control& c = _controls[i];
-          	if (c.latch) {
-          		c.latched = !c.latched;
-          		for (int k : c.keys) { if (c.latched) KeyDown(k); else KeyUp(k); }
-          	} else {
-          		if (c.pressCount++ == 0) for (int k : c.keys) KeyDown(k);
-          	}
-          	[self refreshControl:i];
-          }
-
-          - (void)releaseControl:(int)i {
-          	Control& c = _controls[i];
-          	if (c.latch) return;
-          	if (c.pressCount > 0 && --c.pressCount == 0) for (int k : c.keys) KeyUp(k);
-          	[self refreshControl:i];
+          	_dirs = dirs;
+          	[self moveKnob];
           }
 
           - (void)touchesBegan:(NSSet*)touches withEvent:(UIEvent*)event {
-          	for (UITouch* t in touches) {
-          		int slot = [self allocSlotFor:t];
-          		if (slot < 0) continue;
-          		CGPoint p = [t locationInView:self];
-          		int idx = [self controlIndexAt:p];
-          		_slots[slot].control = idx;
-          		_slots[slot].last = p;
-          		if (idx < 0) {
-          			// look area: nothing on touch down, motion is sent from touchesMoved
-          		} else if (_controls[idx].kind == kStick) {
-          			[self applyStickDirs:[self stickDirsForPoint:p]];
-          		} else {
-          			[self pressControl:idx];
-          		}
+          	[self apply:[self dirsFor:[[touches anyObject] locationInView:self]]];
+          }
+          - (void)touchesMoved:(NSSet*)touches withEvent:(UIEvent*)event {
+          	[self apply:[self dirsFor:[[touches anyObject] locationInView:self]]];
+          }
+          - (void)touchesEnded:(NSSet*)touches withEvent:(UIEvent*)event { [self apply:0]; }
+          - (void)touchesCancelled:(NSSet*)touches withEvent:(UIEvent*)event { [self apply:0]; }
+          - (void)releaseKeys { [self apply:0]; }
+
+          @end
+
+          // ---------------------------------------------------------------------------
+          @implementation HRTouchOverlay {
+          	HRStick* _stick;
+          	NSMutableArray* _buttons;
+          	NSMutableDictionary* _spec;        // button -> @[cx, cy, r] computed in layoutSubviews
+          	UITouch* _lookTouch;
+          	CGPoint _lookLast;
+          }
+
+          - (instancetype)initWithFrame:(CGRect)frame {
+          	if ((self = [super initWithFrame:frame])) {
+          		self.backgroundColor = [UIColor clearColor];
+          		self.multipleTouchEnabled = YES;
+          		_buttons = [NSMutableArray array];
+          		_stick = [[HRStick alloc] initWithFrame:CGRectMake(0, 0, 100, 100)];
+          		[self addSubview:_stick];
+          		[self addBtn:@"<" keys:@[@','] latch:NO tag:100];
+          		[self addBtn:@">" keys:@[@'.'] latch:NO tag:101];
+          		[self addBtn:@"FIRE" keys:@[@' '] latch:NO tag:102];
+          		[self addBtn:@"USE" keys:@[@'x'] latch:NO tag:103];
+          		[self addBtn:@"RUN" keys:@[@'z'] latch:YES tag:104];
+          		[self addBtn:@"[" keys:@[@'['] latch:NO tag:105];
+          		[self addBtn:@"]" keys:@[@']'] latch:NO tag:106];
+          		[self addBtn:@"ESC" keys:@[@(HK_ESCAPE)] latch:NO tag:200];
+          		[self addBtn:@"ENT" keys:@[@(HK_ENTER)] latch:NO tag:201];
+          		[self addBtn:@"MAP" keys:@[@(HK_TAB)] latch:NO tag:202];
+          		[self addBtn:@"Y" keys:@[@'y'] latch:NO tag:203];
+          		[self addBtn:@"N" keys:@[@'n'] latch:NO tag:204];
+          		for (int i = 1; i <= 7; i++)
+          			[self addBtn:[NSString stringWithFormat:@"%d", i] keys:@[@('0' + i)] latch:NO tag:300 + i];
+          		[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(releaseAll)
+          		    name:UIApplicationWillResignActiveNotification object:nil];
+          		[self addBtn:@"U" keys:@[@'u'] latch:NO tag:400];
+          		[self addBtn:@"J" keys:@[@'j'] latch:NO tag:401];
           	}
+          	return self;
+          }
+
+          - (void)addBtn:(NSString*)title keys:(NSArray*)keys latch:(BOOL)latch tag:(int)tag {
+          	HRKeyButton* b = [[HRKeyButton alloc] initWithTitle:title keys:keys latch:latch];
+          	b.tag = tag;
+          	[self addSubview:b];
+          	[_buttons addObject:b];
+          }
+
+          - (HRKeyButton*)btn:(int)tag { return (HRKeyButton*)[self viewWithTag:tag]; }
+
+          - (void)place:(int)tag cx:(CGFloat)cx cy:(CGFloat)cy r:(CGFloat)r {
+          	HRKeyButton* b = [self btn:tag];
+          	b.frame = CGRectMake(cx - r, cy - r, 2 * r, 2 * r);
+          }
+
+          - (void)layoutSubviews {
+          	[super layoutSubviews];
+          	CGFloat W = self.bounds.size.width, H = self.bounds.size.height;
+          	CGFloat u = MAX(1.0, MIN(H / 320.0, 2.0)), m = 14 * u;
+
+          	CGFloat sr = 62 * u;
+          	_stick.frame = CGRectMake(m, H - m - 2 * sr, 2 * sr, 2 * sr);
+          	[self place:100 cx:m + 20 * u cy:H - m - 2 * sr - 24 * u r:20 * u];
+          	[self place:101 cx:m + 2 * sr - 20 * u cy:H - m - 2 * sr - 24 * u r:20 * u];
+
+          	CGFloat fr = 40 * u, fx = W - m - fr, fy = H - m - fr;
+          	[self place:102 cx:fx cy:fy r:fr];
+          	[self place:103 cx:fx - fr - 32 * u cy:fy + 8 * u r:30 * u];
+          	[self place:104 cx:fx - 6 * u cy:fy - fr - 30 * u r:26 * u];
+          	[self place:105 cx:fx - fr - 52 * u cy:fy - 40 * u r:22 * u];
+          	[self place:106 cx:fx - fr - 4 * u cy:fy - 76 * u r:22 * u];
+
+          	CGFloat tr = 18 * u, tx = m + tr, ty = m + tr;
+          	for (int t = 200; t <= 204; t++) {
+          		[self place:t cx:tx cy:ty r:tr];
+          		tx += 2 * tr + 6 * u;
+          	}
+          	CGFloat wr = 15 * u, wx = W - m - wr;
+          	for (int i = 7; i >= 1; i--) {
+          		[self place:300 + i cx:wx cy:m + wr r:wr];
+          		wx -= 2 * wr + 4 * u;
+          	}
+          	[self place:400 cx:W - m - wr cy:m + 3 * wr + 8 * u r:wr];
+          	[self place:401 cx:W - m - 3 * wr - 4 * u cy:m + 3 * wr + 8 * u r:wr];
+          }
+
+          // ---- look area: touches that no control took ------------------------------
+          - (void)touchesBegan:(NSSet*)touches withEvent:(UIEvent*)event {
+          	if (_lookTouch) return;
+          	_lookTouch = [touches anyObject];
+          	_lookLast = [_lookTouch locationInView:self];
           }
 
           - (void)touchesMoved:(NSSet*)touches withEvent:(UIEvent*)event {
-          	for (UITouch* t in touches) {
-          		int slot = [self slotFor:t];
-          		if (slot < 0) continue;
-          		int idx = _slots[slot].control;
-          		CGPoint p = [t locationInView:self];
-          		if (idx == -1) {
-          			// Horizontal drag turns the player; a swipe across the screen is roughly a half turn.
-          			int dx = (int)lround((p.x - _slots[slot].last.x) * hios_get_config().look_sens);
-          			if (dx != 0) {
-          				hios_event_push_mouse_motion(dx, 0);
-          				_slots[slot].last = p;
-          			}
-          		} else if (_controls[idx].kind == kStick) {
-          			[self applyStickDirs:[self stickDirsForPoint:p]];
-          		}
+          	if (!_lookTouch || ![touches containsObject:_lookTouch]) return;
+          	CGPoint p = [_lookTouch locationInView:self];
+          	int dx = (int)lround((p.x - _lookLast.x) * hios_get_config().look_sens);
+          	if (dx != 0) {
+          		hios_event_push_mouse_motion(dx, 0);
+          		_lookLast = p;
           	}
           }
 
-          - (void)finishTouches:(NSSet*)touches {
-          	for (UITouch* t in touches) {
-          		int slot = [self slotFor:t];
-          		if (slot < 0) continue;
-          		int idx = _slots[slot].control;
-          		if (idx >= 0) {
-          			if (_controls[idx].kind == kStick) [self applyStickDirs:0];
-          			else [self releaseControl:idx];
-          		}
-          		_slots[slot] = TouchSlot{nullptr, -1, CGPointZero};
-          	}
+          - (void)touchesEnded:(NSSet*)touches withEvent:(UIEvent*)event {
+          	if (_lookTouch && [touches containsObject:_lookTouch]) _lookTouch = nil;
           }
+          - (void)touchesCancelled:(NSSet*)touches withEvent:(UIEvent*)event { [self touchesEnded:touches withEvent:event]; }
 
-          - (void)touchesEnded:(NSSet*)touches withEvent:(UIEvent*)event { [self finishTouches:touches]; }
-          - (void)touchesCancelled:(NSSet*)touches withEvent:(UIEvent*)event { [self finishTouches:touches]; }
+          - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
 
           - (void)releaseAll {
-          	[self applyStickDirs:0];
-          	for (size_t i = 0; i < _controls.size(); i++) {
-          		Control& c = _controls[i];
-          		BOOL dirty = NO;
-          		if (c.latch && c.latched) { for (int k : c.keys) KeyUp(k); c.latched = NO; dirty = YES; }
-          		while (c.pressCount > 0) { c.pressCount--; if (c.pressCount == 0) for (int k : c.keys) KeyUp(k); dirty = YES; }
-          		if (dirty && i < _layers.count) [self refreshControl:(int)i];
-          	}
-          	for (int i = 0; i < kMaxTouches; i++) _slots[i] = TouchSlot{nullptr, -1, CGPointZero};
-          	for (int k = 0; k < 256; k++) {
-          		if (g_key_down_count[k] > 0) { g_key_down_count[k] = 0; hios_event_push_key(k, 0); }
-          	}
+          	[_stick releaseKeys];
+          	for (HRKeyButton* b in _buttons) [b releaseKeys];
+          	_lookTouch = nil;
+          	for (int k = 0; k < 256; k++)
+          		if (g_key_count[k] > 0) { g_key_count[k] = 0; hios_event_push_key(k, 0); }
           }
-
-          // No drawRect: all visuals are CALayers.
 
           @end
           HRYML_EOF
