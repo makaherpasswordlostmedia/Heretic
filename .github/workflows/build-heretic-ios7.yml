@@ -7285,7 +7285,13 @@ jobs:
                   'extern void **lumpcache;\n'
                   'boolean S_StopSoundID(int sound_id, int priority);\n'
                   'void S_SetMaxVolume(boolean fullprocess);\n\n')
-          open(path, 'w', encoding='latin-1').write(head + s[a:b])
+          body = s[a:b]
+          # DOS let the code read page 0, so the menu sounds (no player mobj yet) worked there. A NULL mobj crashes here:
+          # use a zeroed dummy listener while there is no player.
+          head += ('static mobj_t* S_Listener(void)\n{\n\tstatic mobj_t dummy;\n'
+                   '\treturn players[consoleplayer].mo ? players[consoleplayer].mo : &dummy;\n}\n\n')
+          body = body.replace('players[consoleplayer].mo', 'S_Listener()')
+          open(path, 'w', encoding='latin-1').write(head + body)
 
           # the DMX based I_SOUND.C is replaced by ios/src/port/i_sound.c
           os.remove(os.path.join(ROOT, 'i_sound.c'))
