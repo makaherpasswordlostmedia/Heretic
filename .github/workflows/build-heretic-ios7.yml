@@ -1438,6 +1438,24 @@ jobs:
 
           #define BS_BUILD_ID __DATE__ " " __TIME__
 
+          // ---- DOS-compatible recovery from NULL-page reads ---------------------------------------------------------------
+          // The original game (DOS4GW) could read page 0 without faulting, and a few code paths rely on it. On iOS that is a
+          // SIGSEGV. The game loop arms this: a fault on a tiny address on the game thread aborts the current frame instead
+          // of killing the app, and pc/lr are logged so the bug can be fixed properly. Gives up after too many in a row.
+          extern "C" {
+          sigjmp_buf hios_recover_jmp;
+          volatile int hios_recover_armed = 0;
+          volatile int hios_recover_count = 0;
+          volatile int hios_recover_streak = 0; // faulted frames in a row; the game loop clears it after a good frame
+          }
+          static pthread_t g_recover_thread;
+
+          extern "C" void hios_recover_arm(void)
+          {
+          	g_recover_thread = pthread_self();
+          	hios_recover_armed = 1;
+          }
+
           namespace {
 
           const int kRingSize = 96;
@@ -2337,6 +2355,22 @@ jobs:
 
           void crash_signal_handler(int sig, siginfo_t* si, void* uctx)
           {
+          	if ((sig == SIGSEGV || sig == SIGBUS) && hios_recover_armed != 0 && si != nullptr &&
+          		(uintptr_t)si->si_addr < 0x10000u && pthread_equal(pthread_self(), g_recover_thread) &&
+          		hios_recover_streak < 60)
+          	{
+          		Regs rr;
+          		memset(&rr, 0, sizeof(rr));
+          		++hios_recover_count;
+          		++hios_recover_streak;
+          		if (hios_recover_count <= 20 && get_regs(uctx, &rr))
+          		{
+          			hios_trace("NULL-READ recovered #%d: addr=0x%x pc=0x%x lr=0x%x", hios_recover_count,
+          				(unsigned)(uintptr_t)si->si_addr, (unsigned)rr.pc, (unsigned)rr.lr);
+          		}
+          		siglongjmp(hios_recover_jmp, 1);
+          	}
+
           	if (sig == SIGABRT && g_report_written != 0)
           	{
           		reset_to_default(sig);
@@ -5160,6 +5194,9 @@ jobs:
           void hios_trace_mem(const char* tag);
           void hios_run_state(int is_foreground_active);
 
+          /* NULL-page read recovery (see hios_crash.cpp): D_DoomLoop arms it and sigsetjmp()s to hios_recover_jmp. */
+          void hios_recover_arm(void);
+
           #ifdef __cplusplus
           }
           #endif
@@ -7279,6 +7316,23 @@ jobs:
           open(path, 'w', encoding='latin-1').write(m)
 
 
+          # --- d_main.c: survive NULL-page reads (DOS tolerated them, iOS raises SIGSEGV): abort the frame, keep running ---
+          path = os.path.join(ROOT, 'd_main.c')
+          d = open(path, encoding='latin-1').read()
+          old = 'void D_DoomLoop(void)\n{'
+          assert d.count(old) == 1
+          d = d.replace(old, '#include <setjmp.h>\nextern sigjmp_buf hios_recover_jmp;\nextern volatile int hios_recover_streak;\nvoid hios_recover_arm(void);\n\n' + old)
+          old = '\tI_InitGraphics();\n\twhile(1)\n\t{\n'
+          assert d.count(old) == 1
+          d = d.replace(old, '\tI_InitGraphics();\n\twhile(1)\n\t{\n'
+                        '\t\tif(sigsetjmp(hios_recover_jmp, 1))\n\t\t{\n\t\t\tI_StartFrame(); // a NULL read aborted the previous frame\n\t\t}\n'
+                        '\t\thios_recover_arm();\n')
+          old = '\t\tD_Display();\n\t}\n}\n'
+          assert d.count(old) == 1
+          d = d.replace(old, '\t\tD_Display();\n\t\thios_recover_streak = 0;\n\t}\n}\n')
+          open(path, 'w', encoding='latin-1').write(d)
+
+
           # --- i_ibm.c: keep only the sound channel manager (S_*) -----------------------------------------
           path = os.path.join(ROOT, 'i_ibm.c')
           s = open(path, encoding='latin-1').read()
@@ -7300,6 +7354,11 @@ jobs:
           head += ('static mobj_t* S_Listener(void)\n{\n\tstatic mobj_t dummy;\n'
                    '\treturn players[consoleplayer].mo ? players[consoleplayer].mo : &dummy;\n}\n\n')
           body = body.replace('players[consoleplayer].mo', 'S_Listener()')
+          # Original bug hidden by DOS (page 0 is readable): the pan angle in S_StartSound used channel[i].mo, which is only
+          # assigned AFTER this code (still NULL for a free channel). The sound origin is what was meant.
+          bad = 'S_Listener()->y, channel[i].mo->x, channel[i].mo->y);\n\t\tangle = (angle-viewangle)>>24;\n\t\tsep = angle*2-128;'
+          assert body.count(bad) == 1
+          body = body.replace(bad, 'S_Listener()->y, origin->x, origin->y);\n\t\tangle = (angle-viewangle)>>24;\n\t\tsep = angle*2-128;')
           open(path, 'w', encoding='latin-1').write(head + body)
 
           # the DMX based I_SOUND.C is replaced by ios/src/port/i_sound.c
