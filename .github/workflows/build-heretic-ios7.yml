@@ -7270,6 +7270,15 @@ jobs:
           r = r.replace('#ifndef __i386\n#ifndef __m68k', '#if 1 // C version (no assembly on this platform)\n#if 1')
           open(path, 'w', encoding='latin-1').write(r)
 
+          # --- m_misc.c: key defaults exist only for __WATCOMC__ (scancodes) and __NeXT__ (ASCII); with neither every
+          # key_* binding was 0, so nothing but the menu worked. Use the ASCII/KEY_* table (what the bridge sends).
+          path = os.path.join(ROOT, 'm_misc.c')
+          m = open(path, encoding='latin-1').read()
+          assert m.count('#ifdef __NeXT__\n\t{ "key_right"') == 1
+          m = m.replace('#ifdef __NeXT__\n\t{ "key_right"', '#if 1 // ASCII key defaults\n\t{ "key_right"')
+          open(path, 'w', encoding='latin-1').write(m)
+
+
           # --- i_ibm.c: keep only the sound channel manager (S_*) -----------------------------------------
           path = os.path.join(ROOT, 'i_ibm.c')
           s = open(path, encoding='latin-1').read()
